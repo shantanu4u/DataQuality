@@ -1,0 +1,74 @@
+# devkit:send-docs-to-obsidian, written by `devkit init`; its one copy lives in devkit
+# (templates/project/.github/workflows).
+#
+# Copies this repository's notes (top-level .md files and everything .md under docs/) into
+# 01-GitHub-Repos/<repository>/ of the owner's obsidian-brain repository, which the Obsidian
+# vault syncs with (mcp-hub: obsidian-sync.ps1). One way: edit notes here, not in the vault.
+#
+# Needs the BRAIN_TOKEN Actions secret: a fine-grained token with Contents: read and write
+# on obsidian-brain only. Without it this warns and sends nothing.
+name: Send docs to Obsidian
+
+on:
+  push:
+    paths: ["*.md", "docs/**/*.md", ".github/workflows/send-docs-to-obsidian.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: send-docs-to-obsidian
+
+jobs:
+  send:
+    if: github.ref_name == github.event.repository.default_branch || github.ref_name == 'Ideas/NewFeatures'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      BRAIN_REPOSITORY: ${{ vars.BRAIN_REPOSITORY || 'kumsha-labs/obsidian-brain' }}
+      BRAIN_TOKEN: ${{ secrets.BRAIN_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Copy the notes and push
+        run: |
+          set -euo pipefail
+          if [ -z "$BRAIN_TOKEN" ]; then
+            echo "::warning::BRAIN_TOKEN is not set, so no notes were sent to $BRAIN_REPOSITORY."
+            exit 0
+          fi
+          basic="$(printf 'x-access-token:%s' "$BRAIN_TOKEN" | base64 -w0 2>/dev/null || printf 'x-access-token:%s' "$BRAIN_TOKEN" | base64)"
+          echo "::add-mask::$basic"
+          brain() { git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $basic" "$@"; }
+          url="https://github.com/$BRAIN_REPOSITORY.git"
+          if ! heads="$(brain ls-remote --heads "$url")"; then
+            echo "::error::BRAIN_TOKEN cannot read $BRAIN_REPOSITORY."
+            exit 1
+          fi
+          if [ -z "$heads" ]; then
+            echo "::warning::$BRAIN_REPOSITORY is empty: run mcp-hub's vault-setup.ps1 on the vault's PC first, then run this workflow again."
+            exit 0
+          fi
+          name="${GITHUB_REPOSITORY#*/}"
+          work="$(mktemp -d)/brain"
+          brain clone --quiet --depth 1 "$url" "$work"
+          git -C "$work" rm -rq --ignore-unmatch -- "01-GitHub-Repos/$name"
+          git ls-files -z -- ':(glob)*.md' ':(glob)docs/**/*.md' | while IFS= read -r -d '' file; do
+            [ -L "$file" ] && continue
+            mkdir -p "$work/01-GitHub-Repos/$name/$(dirname "$file")"
+            cp "$file" "$work/01-GitHub-Repos/$name/$file"
+          done
+          cd "$work"
+          git add -A "01-GitHub-Repos"
+          if git diff --cached --quiet; then echo "No note changed."; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --quiet -m "$name notes at ${GITHUB_SHA::7}"
+          for attempt in 1 2 3 4 5; do
+            if brain push --quiet origin HEAD; then echo "Sent $name's notes to $BRAIN_REPOSITORY."; exit 0; fi
+            sleep $((attempt * 2))
+            brain pull --quiet --rebase
+          done
+          echo "::error::Could not push to $BRAIN_REPOSITORY."
+          exit 1

@@ -1,0 +1,67 @@
+# devkit:architecture-atlas caller v2
+# Thin sender. It only sends a repository_dispatch event to the architecture atlas,
+# which checks this repository out with its own token, writes the pages, runs Graphify,
+# AppMap, DeepWiki and the Obsidian page, and opens one atlas pull request. A dispatch
+# works for repositories of any owner. Written by `devkit init`; its one copy lives in
+# devkit (templates/project/.github/workflows).
+#
+# Needs the ATLAS_DISPATCH_TOKEN secret (devkit: scripts/push-secrets.sh --atlas).
+# Optional variables: ATLAS_SYSTEM_SLUG groups repositories; ATLAS_REPOSITORY points
+# at another atlas.
+name: Architecture Atlas
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      full_refresh:
+        description: Process all four integrations and every page
+        required: false
+        type: boolean
+        default: true
+      system_slug:
+        description: Optional system folder override
+        required: false
+        type: string
+        default: ""
+  schedule:
+    # Weekly catch-up. Failed tools are retried even when the revision is unchanged.
+    - cron: "20 6 * * 1"
+
+permissions: {}
+
+jobs:
+  notify:
+    if: github.event_name != 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || github.ref == 'refs/heads/Ideas/NewFeatures'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tell the atlas
+        env:
+          GH_TOKEN: ${{ secrets.ATLAS_DISPATCH_TOKEN }}
+          ATLAS_REPOSITORY: ${{ vars.ATLAS_REPOSITORY || 'kumsha-labs/architecture-atlas' }}
+          SOURCE: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+          FULL_REFRESH: ${{ inputs.full_refresh }}
+          IN_SLUG: ${{ inputs.system_slug }}
+          VAR_SLUG: ${{ vars.ATLAS_SYSTEM_SLUG }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::ATLAS_DISPATCH_TOKEN is not set, so $ATLAS_REPOSITORY was not told about this run. From your computer, in devkit: scripts/push-secrets.sh --atlas $SOURCE"
+            exit 0
+          fi
+          before=""; mode=auto; scope=""
+          case "$EVENT" in
+            push) before="$PUSH_BEFORE" ;;
+            workflow_dispatch) if [ "$FULL_REFRESH" = true ]; then mode=refresh; scope=all; fi ;;
+          esac
+          jq -n \
+            --arg source "$SOURCE" --arg before "$before" --arg after "$SHA" \
+            --arg slug "${IN_SLUG:-$VAR_SLUG}" --arg scope "$scope" --arg mode "$mode" \
+            '{event_type: "atlas-sync", client_payload: {source_repository: $source,
+              before_sha: $before, after_sha: $after, system_slug: $slug,
+              refresh_scope: $scope, mode: $mode}}' \
+          | gh api --method POST "repos/$ATLAS_REPOSITORY/dispatches" --input -
+          echo "Sent $SOURCE@${SHA:0:12} to $ATLAS_REPOSITORY (mode $mode). The run is under that repository's Actions, workflow Architecture Atlas sync."
