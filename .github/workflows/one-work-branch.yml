@@ -1,0 +1,94 @@
+# devkit:one-work-branch, written by `devkit init`; its one copy lives in devkit
+# (templates/project/.github/workflows).
+name: One work branch
+
+# The owner's rule: a repository has `main` and `Ideas/NewFeatures`, and all new work goes to
+# `Ideas/NewFeatures`. GitHub blocks new branches only on paid plans (for private
+# repositories), so this undoes them: a push to any other branch is merged into
+# `Ideas/NewFeatures` and the branch is deleted, with every other branch that is already
+# merged. A conflict fails the run and keeps the branch, so no work is lost.
+#
+# Left alone: environment branches (Dev, UAT, Prod, ...), the Orchestrator's own task branches
+# (it deletes them after its review and your approval), and names in the repository variable
+# KEEP_BRANCHES (separated by spaces).
+
+on:
+  push:
+    branches:
+      - "**"
+      - "!main"
+      - "!master"
+      - "!Ideas/NewFeatures"
+      - "!task/**"
+      - "!orchestrator/**"
+      - "!dependabot/**"
+      - "!gh-pages"
+      - "![Dd]ev"
+      - "!UAT"
+      - "!Prod"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: one-work-branch
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    env:
+      TARGET: Ideas/NewFeatures
+      KEEP: main master Ideas/NewFeatures gh-pages Dev dev UAT Prod task/* orchestrator/* dependabot/* ${{ vars.KEEP_BRANCHES }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: Ideas/NewFeatures
+          fetch-depth: 0
+
+      - name: Merge the branch and delete it
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          set -f  # KEEP holds patterns, not file names
+          kept() { local p; for p in $KEEP; do [[ "$1" == $p ]] && return 0; done; return 1; }
+          if kept "$BRANCH"; then echo "$BRANCH is kept."; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          fetch() { git fetch --quiet --prune origin "+refs/heads/*:refs/remotes/origin/*"; }
+          for attempt in 1 2 3 4 5; do
+            fetch
+            git rev-parse --verify --quiet "refs/remotes/origin/$BRANCH" >/dev/null || { echo "$BRANCH is already gone."; break; }
+            git checkout --quiet --force -B "$TARGET" "refs/remotes/origin/$TARGET"
+            if ! git merge --no-edit -m "Merge $BRANCH into $TARGET" "refs/remotes/origin/$BRANCH"; then
+              echo "::error::$BRANCH conflicts with $TARGET, so it was kept. Merge it by hand: git checkout $TARGET && git merge origin/$BRANCH"
+              exit 1
+            fi
+            if git push --quiet origin "HEAD:refs/heads/$TARGET"; then break; fi
+            if [ "$attempt" = 5 ]; then echo "::error::Could not push $TARGET, so $BRANCH was kept."; exit 1; fi
+            sleep $((attempt * 3))
+          done
+          # Delete every branch whose work is in TARGET. The lease refuses the deletion when
+          # somebody pushed to the branch meanwhile.
+          fetch
+          git for-each-ref --format='%(objectname) %(refname:strip=3)' refs/remotes/origin | while read -r sha name; do
+            [ "$name" != HEAD ] || continue
+            if kept "$name"; then continue; fi
+            if git merge-base --is-ancestor "$sha" "refs/remotes/origin/$TARGET"; then
+              git push --quiet --force-with-lease="refs/heads/$name:$sha" origin ":refs/heads/$name" \
+                && echo "Deleted $name: its work is in $TARGET." || echo "::warning::Could not delete $name."
+            else
+              echo "::warning::$name has work that is not in $TARGET, so it was kept."
+            fi
+          done
+
+      # A push made with github.token starts no workflow, so tell the atlas here.
+      - name: Tell the architecture atlas
+        if: ${{ hashFiles('.github/workflows/architecture-atlas.yml') != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/architecture-atlas.yml/dispatches" \
+            -f ref="$TARGET" -f 'inputs[full_refresh]=false' || echo "::notice::The atlas hears of it on the next push."
